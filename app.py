@@ -21,6 +21,8 @@ from crowd_engine import AnalysisResult, CrowdAnalyzer, MonitorConfig
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "models" / "yolov8n.onnx"
+CROWD_MODEL_PATH = BASE_DIR / "models" / "yolov8n_crowdhuman.onnx"
+HEAD_MODEL_PATH = BASE_DIR / "models" / "yolo-head-nano.onnx"
 UPLOAD_DIR = BASE_DIR / "uploads"
 SAMPLE_PATH = BASE_DIR / "static" / "sample_crowd.jpg"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -28,7 +30,11 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 150 * 1024 * 1024  # 150 MB max upload
 
-analyzer = CrowdAnalyzer(MODEL_PATH)
+analyzer = CrowdAnalyzer(
+    MODEL_PATH,
+    crowd_model_path=CROWD_MODEL_PATH,
+    head_model_path=HEAD_MODEL_PATH,
+)
 config_lock = threading.Lock()
 current_config = MonitorConfig()
 last_image_lock = threading.Lock()

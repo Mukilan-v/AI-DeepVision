@@ -57,20 +57,34 @@ class CrowdAnalyzer:
     INPUT_SIZE = 640
     PERSON_CLASS_ID = 0
 
-    def __init__(self, model_path: str | Path) -> None:
+    @staticmethod
+    def _load_session(
+        path: str | Path, opts: ort.SessionOptions
+    ) -> tuple[ort.InferenceSession, str, str]:
+        sess = ort.InferenceSession(
+            str(path), sess_options=opts, providers=["CPUExecutionProvider"]
+        )
+        return sess, sess.get_inputs()[0].name, sess.get_outputs()[0].name
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        crowd_model_path: str | Path | None = None,
+        head_model_path: str | Path | None = None,
+    ) -> None:
         self.model_path = Path(model_path)
         if not self.model_path.exists():
             raise FileNotFoundError(f"ONNX model not found at {self.model_path}")
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.session = ort.InferenceSession(
-            str(self.model_path),
-            sess_options=opts,
-            providers=["CPUExecutionProvider"],
-        )
-        self.input_name = self.session.get_inputs()[0].name
-        self.output_name = self.session.get_outputs()[0].name
+        self.sessions: dict[str, tuple[ort.InferenceSession, str, str]] = {
+            "coco": self._load_session(self.model_path, opts)
+        }
+        for key, opt_path in (("crowd", crowd_model_path), ("head", head_model_path)):
+            if opt_path is not None and Path(opt_path).exists():
+                self.sessions[key] = self._load_session(opt_path, opts)
+
         self._lock = threading.Lock()
 
     def _letterbox(self, image: np.ndarray) -> tuple[np.ndarray, float, tuple[int, int]]:
@@ -122,7 +136,10 @@ class CrowdAnalyzer:
         return out, is_blurry
 
     def _infer_raw(
-        self, crop: np.ndarray, conf_threshold: float
+        self,
+        crop: np.ndarray,
+        conf_threshold: float,
+        model_key: str = "coco",
     ) -> tuple[np.ndarray, np.ndarray]:
         """Run single YOLOv8n ONNX pass on a crop and return (boxes_xyxy, scores)."""
         h, w = crop.shape[:2]
@@ -131,10 +148,13 @@ class CrowdAnalyzer:
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         blob = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
 
-        with self._lock:
-            preds = self.session.run([self.output_name], {self.input_name: blob})[0]
+        key = model_key if model_key in self.sessions else "coco"
+        sess, in_name, out_name = self.sessions[key]
 
-        # Output shape: [1, 84, 8400] -> transpose to [8400, 84]
+        with self._lock:
+            preds = sess.run([out_name], {in_name: blob})[0]
+
+        # Output shape: [1, 84, 8400] (COCO) or [1, 5, 8400] (CrowdHuman/Head) -> [8400, C]
         rows = np.squeeze(preds, axis=0).T
         person_scores = rows[:, 4 + self.PERSON_CLASS_ID]
         mask = person_scores >= conf_threshold
@@ -159,7 +179,9 @@ class CrowdAnalyzer:
         y2 = np.clip(cy + bh / 2.0, 0, h - 1)
 
         boxes = np.column_stack([x1, y1, x2, y2]).astype(np.float32)
-        valid = ((boxes[:, 2] - boxes[:, 0]) >= 8.0) & ((boxes[:, 3] - boxes[:, 1]) >= 12.0)
+        min_w = 5.0 if key != "coco" else 8.0
+        min_h = 5.0 if key != "coco" else 12.0
+        valid = ((boxes[:, 2] - boxes[:, 0]) >= min_w) & ((boxes[:, 3] - boxes[:, 1]) >= min_h)
         return boxes[valid], filtered_scores[valid]
 
     @staticmethod
@@ -184,6 +206,8 @@ class CrowdAnalyzer:
         conf_threshold: float,
         all_boxes: list[np.ndarray],
         all_scores: list[float],
+        model_key: str = "coco",
+        is_crowd_flags: list[bool] | None = None,
     ) -> None:
         """Run overlapping grid_n x grid_n crops and append mapped detections."""
         h, w = proc_frame.shape[:2]
@@ -191,8 +215,8 @@ class CrowdAnalyzer:
             return
 
         # Compute tile size so adjacent tiles overlap by overlap_frac.
-        tile_w = min(w, max(160, int(w / (grid_n - (grid_n - 1) * overlap_frac))))
-        tile_h = min(h, max(160, int(h / (grid_n - (grid_n - 1) * overlap_frac))))
+        tile_w = min(w, max(120, int(w / (grid_n - (grid_n - 1) * overlap_frac))))
+        tile_h = min(h, max(120, int(h / (grid_n - (grid_n - 1) * overlap_frac))))
         xs = [int(round(i * (w - tile_w) / (grid_n - 1))) for i in range(grid_n)]
         ys = [int(round(j * (h - tile_h) / (grid_n - 1))) for j in range(grid_n)]
         margin = 6.0
@@ -200,7 +224,9 @@ class CrowdAnalyzer:
         for ty in ys:
             for tx in xs:
                 crop = proc_frame[ty : ty + tile_h, tx : tx + tile_w]
-                t_boxes, t_scores = self._infer_raw(crop, conf_threshold)
+                t_boxes, t_scores = self._infer_raw(
+                    crop, conf_threshold, model_key=model_key
+                )
                 for box, score in zip(t_boxes, t_scores):
                     touches_internal_seam = (
                         (tx > 0 and box[0] <= margin)
@@ -219,16 +245,23 @@ class CrowdAnalyzer:
                     )
                     all_boxes.append(mapped)
                     all_scores.append(float(score))
+                    if is_crowd_flags is not None:
+                        is_crowd_flags.append(model_key != "coco")
 
     @staticmethod
     def _estimate_head_anchor(
-        frame: np.ndarray, bx1: int, by1: int, bx2: int, by2: int
+        frame: np.ndarray,
+        bx1: int,
+        by1: int,
+        bx2: int,
+        by2: int,
+        is_head_box: bool = False,
     ) -> tuple[int, int]:
         """Locate the person's head center inside their bounding box."""
         bw_i = bx2 - bx1
         bh_i = by2 - by1
-        if bw_i > bh_i * 1.15:
-            # Sideways/horizontal person: keep box center.
+        if is_head_box or bw_i > bh_i * 1.15 or bh_i <= bw_i * 1.35:
+            # Head-only box, square box, or horizontal person: center of box is the head.
             return int((bx1 + bx2) / 2), int((by1 + by2) / 2)
 
         head_y = int(by1 + 0.14 * bh_i)
@@ -276,28 +309,109 @@ class CrowdAnalyzer:
         iou_threshold: float,
         detection_mode: str = "dense_crowd",
     ) -> list[dict[str, Any]]:
-        """Detect people using single-pass, 2x2 tiled, or multi-scale 3x3 dense crowd mode."""
+        """Detect people using COCO + specialized CrowdHuman multi-scale tiling."""
         proc_frame, is_blurry = self._enhance_if_needed(frame)
         eff_conf = max(0.14, conf_threshold - 0.05) if is_blurry else conf_threshold
 
         all_boxes: list[np.ndarray] = []
         all_scores: list[float] = []
+        is_crowd_flags: list[bool] = []
 
-        # Pass 0: full frame
-        full_boxes, full_scores = self._infer_raw(proc_frame, eff_conf)
+        # Pass 0: full frame COCO
+        full_boxes, full_scores = self._infer_raw(proc_frame, eff_conf, model_key="coco")
         for box, score in zip(full_boxes, full_scores):
             all_boxes.append(box)
             all_scores.append(float(score))
+            is_crowd_flags.append(False)
 
         if detection_mode in ("tiled_2x2", "dense_crowd"):
             self._run_tile_grid(
-                proc_frame, 2, 0.25, eff_conf, all_boxes, all_scores
+                proc_frame,
+                2,
+                0.25,
+                eff_conf,
+                all_boxes,
+                all_scores,
+                model_key="coco",
+                is_crowd_flags=is_crowd_flags,
             )
 
         if detection_mode == "dense_crowd":
-            self._run_tile_grid(
-                proc_frame, 3, 0.28, eff_conf, all_boxes, all_scores
-            )
+            # Check post-NMS full-frame count so a single person's raw anchors don't trigger dense mode.
+            def _nms_count(boxes_xyxy: np.ndarray, scores_arr: np.ndarray, min_s: float) -> int:
+                if len(boxes_xyxy) == 0:
+                    return 0
+                keep_m = scores_arr >= min_s
+                if not np.any(keep_m):
+                    return 0
+                b = boxes_xyxy[keep_m]
+                s = scores_arr[keep_m]
+                xywh = np.column_stack([b[:, 0], b[:, 1], b[:, 2] - b[:, 0], b[:, 3] - b[:, 1]]).tolist()
+                return len(cv2.dnn.NMSBoxes(xywh, s.tolist(), min_s, iou_threshold))
+
+            is_dense_scene = _nms_count(full_boxes, full_scores, eff_conf) >= 6
+            if "crowd" in self.sessions:
+                ch_probe_conf = max(0.16, eff_conf - 0.04)
+                ch_full_boxes, ch_full_scores = self._infer_raw(
+                    proc_frame, ch_probe_conf, model_key="crowd"
+                )
+                is_dense_scene = is_dense_scene or (_nms_count(ch_full_boxes, ch_full_scores, 0.24) >= 6)
+                if is_dense_scene:
+                    for box, score in zip(ch_full_boxes, ch_full_scores):
+                        all_boxes.append(box)
+                        all_scores.append(float(score))
+                        is_crowd_flags.append(True)
+                    for grid_n, ov in ((2, 0.25), (3, 0.28), (4, 0.30)):
+                        self._run_tile_grid(
+                            proc_frame,
+                            grid_n,
+                            ov,
+                            ch_probe_conf,
+                            all_boxes,
+                            all_scores,
+                            model_key="crowd",
+                            is_crowd_flags=is_crowd_flags,
+                        )
+                else:
+                    for box, score in zip(ch_full_boxes, ch_full_scores):
+                        if float(score) >= max(0.35, eff_conf):
+                            all_boxes.append(box)
+                            all_scores.append(float(score))
+                            is_crowd_flags.append(True)
+
+            # In dense scenes, also run SCUT-HEAD detector for top-down aerial heads.
+            if is_dense_scene and "head" in self.sessions:
+                head_conf = max(0.24, eff_conf)
+                h_full_boxes, h_full_scores = self._infer_raw(
+                    proc_frame, head_conf, model_key="head"
+                )
+                for box, score in zip(h_full_boxes, h_full_scores):
+                    all_boxes.append(box)
+                    all_scores.append(float(score))
+                    is_crowd_flags.append(True)
+                for grid_n, ov in ((2, 0.25), (3, 0.28), (4, 0.30)):
+                    self._run_tile_grid(
+                        proc_frame,
+                        grid_n,
+                        ov,
+                        head_conf,
+                        all_boxes,
+                        all_scores,
+                        model_key="head",
+                        is_crowd_flags=is_crowd_flags,
+                    )
+
+            if not is_dense_scene:
+                self._run_tile_grid(
+                    proc_frame,
+                    3,
+                    0.28,
+                    eff_conf,
+                    all_boxes,
+                    all_scores,
+                    model_key="coco",
+                    is_crowd_flags=is_crowd_flags,
+                )
 
         if not all_boxes:
             return []
@@ -315,15 +429,17 @@ class CrowdAnalyzer:
         indices = cv2.dnn.NMSBoxes(
             nms_boxes,
             all_scores,
-            score_threshold=eff_conf,
+            score_threshold=min(eff_conf, 0.16),
             nms_threshold=iou_threshold,
         )
         if len(indices) == 0:
             return []
 
+        # Prioritize COCO full-body detections over head-only boxes when they overlap,
+        # so full-body boxes suppress redundant head sub-boxes inside them.
         kept = sorted(
             np.array(indices).flatten().tolist(),
-            key=lambda i: all_scores[i],
+            key=lambda i: (not is_crowd_flags[i], all_scores[i]),
             reverse=True,
         )
 
@@ -336,7 +452,9 @@ class CrowdAnalyzer:
                 continue
             final_boxes.append(cand)
             bx1, by1, bx2, by2 = int(cand[0]), int(cand[1]), int(cand[2]), int(cand[3])
-            ax, ay = self._estimate_head_anchor(frame, bx1, by1, bx2, by2)
+            ax, ay = self._estimate_head_anchor(
+                frame, bx1, by1, bx2, by2, is_head_box=is_crowd_flags[idx]
+            )
             detections.append(
                 {
                     "x1": bx1,
@@ -445,13 +563,16 @@ class CrowdAnalyzer:
 
         density_small = np.zeros((sh, sw), dtype=np.float32)
         max_sigma_allowed = max(14.0, min(sh, sw) * 0.075)
+        is_many = len(detections) > 25
+        min_sigma_allowed = 4.5 if is_many else 9.0
+        sigma_mult = 0.48 if is_many else 0.24
 
         for det in detections:
             ax = min(sw - 1, max(0, int(det["anchor_x"] * sx_ratio)))
             ay = min(sh - 1, max(0, int(det["anchor_y"] * sy_ratio)))
             bw = (det["x2"] - det["x1"]) * sx_ratio
             bh = (det["y2"] - det["y1"]) * sy_ratio
-            sigma = float(np.clip(min(bw, bh) * 0.24, 9.0, max_sigma_allowed))
+            sigma = float(np.clip(min(bw, bh) * sigma_mult, min_sigma_allowed, max_sigma_allowed))
             radius = int(np.ceil(sigma * 2.5))
 
             x0 = max(0, ax - radius)
@@ -580,12 +701,15 @@ class CrowdAnalyzer:
                         cv2.LINE_AA,
                     )
 
-        # Draw person bounding boxes (use thinner lines in dense crowds so people remain visible).
+        # Draw person bounding boxes (keep lines crisp and thin in dense crowds).
         if cfg.show_boxes:
             box_color = (48, 59, 255) if status == "OVERCROWDED" else (34, 197, 94)
-            base_thick = 1 if len(detections) > 25 else 2
-            box_thickness = max(1, int(round(base_thick * ui_scale)))
-            dot_radius = max(2, int(round((2 if len(detections) > 25 else 3) * ui_scale)))
+            if len(detections) > 35:
+                box_thickness = 1
+                dot_radius = 2
+            else:
+                box_thickness = max(1, int(round(2 * ui_scale)))
+                dot_radius = max(2, int(round(3 * ui_scale)))
             for det in detections:
                 cv2.rectangle(
                     annotated,
