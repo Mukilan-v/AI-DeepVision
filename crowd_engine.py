@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
 import threading
 import time
@@ -78,6 +79,7 @@ class CrowdAnalyzer:
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = min(8, os.cpu_count() or 4)
         self.sessions: dict[str, tuple[ort.InferenceSession, str, str]] = {
             "coco": self._load_session(self.model_path, opts)
         }
@@ -324,7 +326,7 @@ class CrowdAnalyzer:
             all_scores.append(float(score))
             is_crowd_flags.append(False)
 
-        if detection_mode in ("tiled_2x2", "dense_crowd"):
+        if detection_mode == "tiled_2x2":
             self._run_tile_grid(
                 proc_frame,
                 2,
@@ -379,17 +381,10 @@ class CrowdAnalyzer:
                             all_scores.append(float(score))
                             is_crowd_flags.append(True)
 
-            # In dense scenes, also run SCUT-HEAD detector for top-down aerial heads.
+            # In dense scenes, engage SCUT-HEAD 3x3 + 4x4 for top-down aerial heads.
             if is_dense_scene and "head" in self.sessions:
                 head_conf = max(0.24, eff_conf)
-                h_full_boxes, h_full_scores = self._infer_raw(
-                    proc_frame, head_conf, model_key="head"
-                )
-                for box, score in zip(h_full_boxes, h_full_scores):
-                    all_boxes.append(box)
-                    all_scores.append(float(score))
-                    is_crowd_flags.append(True)
-                for grid_n, ov in ((2, 0.25), (3, 0.28), (4, 0.30)):
+                for grid_n, ov in ((3, 0.28), (4, 0.30)):
                     self._run_tile_grid(
                         proc_frame,
                         grid_n,
@@ -402,16 +397,17 @@ class CrowdAnalyzer:
                     )
 
             if not is_dense_scene:
-                self._run_tile_grid(
-                    proc_frame,
-                    3,
-                    0.28,
-                    eff_conf,
-                    all_boxes,
-                    all_scores,
-                    model_key="coco",
-                    is_crowd_flags=is_crowd_flags,
-                )
+                for grid_n, ov in ((2, 0.25), (3, 0.28)):
+                    self._run_tile_grid(
+                        proc_frame,
+                        grid_n,
+                        ov,
+                        eff_conf,
+                        all_boxes,
+                        all_scores,
+                        model_key="coco",
+                        is_crowd_flags=is_crowd_flags,
+                    )
 
         if not all_boxes:
             return []
@@ -483,7 +479,12 @@ class CrowdAnalyzer:
         wide_count = sum(
             1 for d in dets if (d["x2"] - d["x1"]) > (d["y2"] - d["y1"]) * 1.08
         )
-        looks_sideways = len(dets) <= 2 or (len(dets) > 0 and wide_count >= len(dets) * 0.45)
+        max_conf = max((d["confidence"] for d in dets), default=0.0)
+        looks_sideways = (
+            len(dets) == 0
+            or (wide_count >= max(1, len(dets) * 0.45))
+            or (len(dets) <= 2 and max_conf < 0.42)
+        )
         if not looks_sideways:
             return dets
 
