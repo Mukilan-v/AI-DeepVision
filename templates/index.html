@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Deep Vision Crowd Monitor</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>Deep Vision Crowd Monitor</h1>
+        <p class="subtitle">AI-Enabled Density Estimation &amp; Overcrowd Detection (ONNX Ultra-Lightweight)</p>
+      </div>
+    </div>
+    <div class="status-pill status-normal" id="globalStatusPill">NORMAL</div>
+  </header>
+
+  <main class="layout">
+    <section class="panel viewport-panel">
+      <div class="panel-header">
+        <h2>Live Monitor &amp; Density Map</h2>
+        <div class="controls-row">
+          <label class="btn btn-primary" for="imageInput">Analyze Image</label>
+          <input type="file" id="imageInput" accept="image/*" hidden />
+
+          <label class="btn btn-secondary" for="videoInput">Analyze Video</label>
+          <input type="file" id="videoInput" accept="video/*" hidden />
+
+          <button class="btn btn-secondary" id="webcamStartBtn">Start Webcam</button>
+          <button class="btn btn-danger" id="stopStreamBtn" disabled>Stop Stream</button>
+          <button class="btn btn-ghost" id="rotateImageBtn" disabled>Rotate 90&deg;</button>
+          {% if has_sample %}
+          <button class="btn btn-ghost" id="sampleBtn">Test Sample</button>
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="viewer-box">
+        <img id="previewImage" alt="Crowd analysis output" class="hidden" />
+        <img id="videoStream" alt="Live crowd stream" class="hidden" />
+        <div id="placeholderState" class="placeholder">
+          <p>Upload a crowd image, upload a video clip, or start your webcam.</p>
+          <p class="muted">Processed locally via CPU ONNX Runtime (YOLOv8n + Gaussian Density Heatmap). No PWA required.</p>
+        </div>
+      </div>
+
+      <div class="reason-banner" id="reasonBanner">
+        Source: <strong id="sourceLabel">Idle</strong> &mdash; <span id="alertReason">Waiting for input</span>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <section class="panel metrics-grid">
+        <div class="metric-card">
+          <span class="metric-label">Crowd Count</span>
+          <strong class="metric-value" id="metricCount">0</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Density / MP</span>
+          <strong class="metric-value" id="metricDensity">0.0</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Peak Zone</span>
+          <strong class="metric-value" id="metricPeakZone">0</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">CPU Latency</span>
+          <strong class="metric-value" id="metricLatency">0 ms</strong>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>3x3 Spatial Zone Heatmap</h3>
+        <div class="zone-grid" id="zoneGrid">
+          <div class="zone-cell">Z1-1<br /><strong>0</strong></div>
+          <div class="zone-cell">Z1-2<br /><strong>0</strong></div>
+          <div class="zone-cell">Z1-3<br /><strong>0</strong></div>
+          <div class="zone-cell">Z2-1<br /><strong>0</strong></div>
+          <div class="zone-cell">Z2-2<br /><strong>0</strong></div>
+          <div class="zone-cell">Z2-3<br /><strong>0</strong></div>
+          <div class="zone-cell">Z3-1<br /><strong>0</strong></div>
+          <div class="zone-cell">Z3-2<br /><strong>0</strong></div>
+          <div class="zone-cell">Z3-3<br /><strong>0</strong></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Detection &amp; Threshold Controls</h3>
+        <div class="form-grid">
+          <label>
+            Warning Count
+            <input type="number" id="warnCount" min="1" value="8" />
+          </label>
+          <label>
+            Overcrowd Count
+            <input type="number" id="overcrowdCount" min="1" value="15" />
+          </label>
+          <label>
+            Zone Limit
+            <input type="number" id="zoneLimit" min="1" value="5" />
+          </label>
+          <label>
+            Confidence (<span id="confVal">0.22</span>)
+            <input type="range" id="confRange" min="0.10" max="0.85" step="0.01" value="0.22" />
+          </label>
+          <label class="full-span">
+            Detection Mode
+            <select id="detectionMode">
+              <option value="dense_crowd" selected>Dense Crowd (Full + 2x2 + 3x3 Multi-Scale)</option>
+              <option value="tiled_2x2">High Accuracy (Full + 2x2 Tiled)</option>
+              <option value="fast">Fast (Single Pass)</option>
+            </select>
+          </label>
+        </div>
+        <div class="toggle-row">
+          <label><input type="checkbox" id="showHeatmap" checked /> Density Heatmap</label>
+          <label><input type="checkbox" id="showBoxes" checked /> Bounding Boxes</label>
+          <label><input type="checkbox" id="showGrid" checked /> 3x3 Grid</label>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header compact">
+          <h3>Overcrowd Alert Log</h3>
+          <button class="btn btn-ghost btn-sm" id="clearAlertsBtn">Clear</button>
+        </div>
+        <ul class="alert-list" id="alertList">
+          <li class="muted">No alerts recorded yet.</li>
+        </ul>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
