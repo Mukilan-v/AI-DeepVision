@@ -17,6 +17,12 @@
 
 ---
 
+## Certificate of Completion
+
+![Infosys Springboard Certificate of Completion](assets/certificate-of-completion.png)
+
+---
+
 ## How It Works
 
 1. **Image / Video / Webcam Input (`app.py`):**
